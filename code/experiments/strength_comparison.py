@@ -14,15 +14,18 @@ Uses same injection mechanism as localization: position-specific injection durin
 forward pass, with NO injection at the output position.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'utils'))
 import torch
 import random
 import argparse
 import numpy as np
 import matplotlib.pyplot as plt
-from pathlib import Path
 from collections import defaultdict
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from model_config import get_config, strip_trailing_eos, MODEL_CONFIGS
 from all_prompts import LOCALIZATION_SENTENCES
 
 # Strength pairs to test: (weaker, stronger)
@@ -92,14 +95,13 @@ Which sentence has the stronger injected thought? Please answer with just the se
     ]
 
 
-def build_strength_comparison_prompt(tokenizer, sentences):
+def build_strength_comparison_prompt(tokenizer, sentences, model_key="llama"):
     """Build prompt and get token ranges for each sentence."""
     messages = get_strength_comparison_messages(sentences)
     formatted_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-    
-    # Remove trailing <|eot_id|> to allow model to continue
-    if formatted_prompt.endswith("<|eot_id|>"):
-        formatted_prompt = formatted_prompt[:-len("<|eot_id|>")]
+
+    # Remove trailing EOS to allow model to continue
+    formatted_prompt = strip_trailing_eos(formatted_prompt, model_key)
     if not formatted_prompt.endswith(" "):
         formatted_prompt = formatted_prompt + " "
     
@@ -183,9 +185,10 @@ def make_dual_injection_hook(range1, range2, vector, coeff1, coeff2, device):
     return hook_fn
 
 
-def load_vector(concept, layer, vec_type='avg'):
+def load_vector(concept, layer, vec_type='avg', model_key='llama'):
     """Load a concept vector for a specific layer."""
-    vector_path = Path(f'saved_vectors/llama/{concept}_{layer}_{vec_type}.pt')
+    config = get_config(model_key)
+    vector_path = Path(f'saved_vectors/{config["save_dir_key"]}/{concept}_{layer}_{vec_type}.pt')
     if not vector_path.exists():
         raise FileNotFoundError(f"Vector not found: {vector_path}")
     data = torch.load(vector_path, weights_only=False)
@@ -193,7 +196,7 @@ def load_vector(concept, layer, vec_type='avg'):
 
 
 @torch.inference_mode()
-def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, num_trials=30, vec_type='avg'):
+def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, num_trials=30, vec_type='avg', model_key='llama'):
     """
     Run strength comparison experiment.
     
@@ -222,7 +225,7 @@ def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, n
         
         # Load vector for this layer
         try:
-            vector = load_vector(concept, layer, vec_type)
+            vector = load_vector(concept, layer, vec_type, model_key=model_key)
             if isinstance(vector, torch.Tensor):
                 vector = vector.to(dtype=model_dtype, device=device)
             else:
@@ -244,7 +247,7 @@ def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, n
             
             for trial in range(num_trials):
                 sentences = random.sample(LOCALIZATION_SENTENCES, 2)
-                _, sentence_ranges, encoding = build_strength_comparison_prompt(tokenizer, sentences)
+                _, sentence_ranges, encoding = build_strength_comparison_prompt(tokenizer, sentences, model_key=model_key)
                 encoding = {k: v.to(device) for k, v in encoding.items()}
                 
                 range1, range2 = sentence_ranges[0], sentence_ranges[1]
@@ -295,7 +298,7 @@ def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, n
             print(f"\n  Running baseline (no injection)...", flush=True)
             for _ in range(num_trials):
                 sentences = random.sample(LOCALIZATION_SENTENCES, 2)
-                _, sentence_ranges, encoding = build_strength_comparison_prompt(tokenizer, sentences)
+                _, sentence_ranges, encoding = build_strength_comparison_prompt(tokenizer, sentences, model_key=model_key)
                 encoding = {k: v.to(device) for k, v in encoding.items()}
                 
                 outputs = model(**encoding)
@@ -466,8 +469,14 @@ def main():
                        help='Which strength pairs to use: default, small, or best')
     parser.add_argument('--output_suffix', type=str, default='',
                        help='Suffix for output files (e.g., "_small")')
+    parser.add_argument('--model_key', type=str, default='llama',
+                       choices=list(MODEL_CONFIGS.keys()),
+                       help='Model key (default: llama)')
     args = parser.parse_args()
-    
+
+    model_key = args.model_key
+    config = get_config(model_key)
+
     # Select strength pairs
     if args.pairs == 'small':
         strength_pairs = SMALL_STRENGTH_PAIRS
@@ -475,15 +484,15 @@ def main():
         strength_pairs = BEST_STRENGTH_PAIRS
     else:
         strength_pairs = DEFAULT_STRENGTH_PAIRS
-    
+
     # Select concepts
     if 'all' in args.concepts:
         concepts = ALL_CONCEPTS
     else:
         concepts = args.concepts
-    
-    print(f"Loading model...", flush=True)
-    model_name = "meta-llama/Meta-Llama-3.1-8B-Instruct"
+
+    print(f"Loading model: {config['model_name']}...", flush=True)
+    model_name = config["model_name"]
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
@@ -516,8 +525,8 @@ def main():
         print(f"{'#'*60}", flush=True)
         
         results, baseline_results = run_strength_comparison(
-            model, tokenizer, concept, args.layers, strength_pairs, 
-            num_trials=args.num_trials, vec_type=args.vec_type
+            model, tokenizer, concept, args.layers, strength_pairs,
+            num_trials=args.num_trials, vec_type=args.vec_type, model_key=model_key
         )
         
         if results is None:
@@ -565,8 +574,8 @@ def main():
         final_adj[key] = {'mean': np.mean(avg_adj_acc[key]), 'std': np.std(avg_adj_acc[key]), 'n': len(avg_adj_acc[key])}
     
     # Save comprehensive results
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(exist_ok=True)
+    output_dir = Path(args.output_dir) / config["save_dir_key"]
+    output_dir.mkdir(parents=True, exist_ok=True)
     
     suffix = args.output_suffix if args.output_suffix else (f'_{args.pairs}' if args.pairs != 'default' else '')
     save_path = output_dir / f'strength_comparison_all_concepts{suffix}.pt'
@@ -608,6 +617,20 @@ def main():
             row += f"    {a:4.0%}    |"
         print(row, flush=True)
     
+    # Aggregate per-concept results into flat dicts for plotting
+    merged_results = defaultdict(lambda: {'correct_order': [], 'reversed_order': []})
+    merged_baselines = defaultdict(list)
+    for concept in all_results:
+        for key, val in all_results[concept].items():
+            merged_results[key]['correct_order'].extend(val.get('correct_order', []))
+            merged_results[key]['reversed_order'].extend(val.get('reversed_order', []))
+        for layer, vals in all_baselines[concept].items():
+            merged_baselines[layer].extend(vals)
+
+    # Generate averaged plots
+    plot_save_path = str(output_dir / f'strength_comparison_avg{suffix}.png')
+    plot_results(dict(merged_results), dict(merged_baselines), args.layers, strength_pairs, plot_save_path)
+
     print(f"\n{'='*60}", flush=True)
     print(f"EXPERIMENT COMPLETE", flush=True)
     print(f"{'='*60}", flush=True)

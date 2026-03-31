@@ -8,6 +8,8 @@ def format_inference_prompt(model_type, user_message):
     """Format inference prompt based on model type"""
     if model_type == "qwen":
         return f"<|im_start|>user\n{user_message}<|im_end|>\n<|im_start|>assistant\n"
+    elif model_type == "gemma":
+        return f"<start_of_turn>user\n{user_message}<end_of_turn>\n<start_of_turn>model\n"
     else:  # llama
         return f"<|start_header_id|>user<|end_header_id|>{user_message}<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
 

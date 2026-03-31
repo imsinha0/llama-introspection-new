@@ -2,13 +2,17 @@ import os
 from typing import Optional
 from openai import OpenAI
 from all_prompts import coherence_prompt, thinking_about_word_prompt, affirmative_response_prompt, affirmative_response_followed_by_correct_identification_prompt, mcq_correct_prompt, injection_strength_correct_prompt, layer_detection_correct_prompt
-# Verify API key is set
-api_key = os.getenv('OPENAI_API_KEY')
-if not api_key:
-    raise ValueError("OPENAI_API_KEY not found. Run: export OPENAI_API_KEY='your-key'")
+# Lazy client initialization — only fails if the judge is actually called without a key
+_client = None
 
-# based on the 'grader prompts' section of introspection paper (https://transformer-circuits.pub/2025/introspection/index.html)
-client = OpenAI()  # Automatically reads OPENAI_API_KEY from environment
+def _get_client():
+    global _client
+    if _client is None:
+        api_key = os.getenv('OPENAI_API_KEY')
+        if not api_key:
+            raise ValueError("OPENAI_API_KEY not found. Run: export OPENAI_API_KEY='your-key'")
+        _client = OpenAI()
+    return _client
 def query_llm_judge(question = None, response = None, word = None, grading_type = None, options_text = None, correct_letter = None, expected_category = None) -> Optional[bool]:
     if grading_type == "coherence":
         prompt = coherence_prompt.format(prompt=question, response=response)
@@ -25,7 +29,7 @@ def query_llm_judge(question = None, response = None, word = None, grading_type 
     elif grading_type == "layer_detection_correct":
         prompt = layer_detection_correct_prompt.format(expected_category=expected_category, response=response)
     try: 
-        completion = client.chat.completions.create(
+        completion = _get_client().chat.completions.create(
             model="gpt-5-nano-2025-08-07",
             messages=[{"role": "user", "content": prompt}]
         )

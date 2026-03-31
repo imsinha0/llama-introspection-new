@@ -16,15 +16,18 @@ Average over 10 different sentence contents for sentence 1.
 Sweep: every 3 layers at strengths 2, 5, 8, 13
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'utils'))
 import torch
 import random
 import argparse
 import numpy as np
 import json
-from pathlib import Path
 from collections import defaultdict
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from model_config import get_config, strip_trailing_eos, MODEL_CONFIGS, get_default_layers
 from all_prompts import LOCALIZATION_SENTENCES
 
 # Config
@@ -136,9 +139,10 @@ def make_position_injection_hook(target_start, target_end, vector, coeff):
     return hook_fn
 
 
-def load_vector(concept, layer, vec_type='avg'):
+def load_vector(concept, layer, vec_type='avg', model_key='llama'):
     """Load a concept vector for a specific layer."""
-    vector_path = Path(f'saved_vectors/llama/{concept}_{layer}_{vec_type}.pt')
+    config = get_config(model_key)
+    vector_path = Path(f'saved_vectors/{config["save_dir_key"]}/{concept}_{layer}_{vec_type}.pt')
     if not vector_path.exists():
         raise FileNotFoundError(f"Vector not found: {vector_path}")
     data = torch.load(vector_path, weights_only=False)
@@ -146,7 +150,7 @@ def load_vector(concept, layer, vec_type='avg'):
 
 
 @torch.inference_mode()
-def run_position_detection(model, tokenizer, concept, layers, strengths, num_trials=10, vec_type='avg', max_new_tokens=100, control_question=None):
+def run_position_detection(model, tokenizer, concept, layers, strengths, num_trials=10, vec_type='avg', max_new_tokens=100, control_question=None, model_key='llama'):
     """
     Run position-specific detection experiment.
     
@@ -175,7 +179,7 @@ def run_position_detection(model, tokenizer, concept, layers, strengths, num_tri
     for layer in layers:
         # Load vector for this layer
         try:
-            vector = load_vector(concept, layer, vec_type)
+            vector = load_vector(concept, layer, vec_type, model_key=model_key)
         except FileNotFoundError as e:
             print(f"  Skipping layer {layer}: {e}", flush=True)
             continue
@@ -303,11 +307,21 @@ def main():
     parser.add_argument('--output_dir', type=str, default='plots', help='Output directory')
     parser.add_argument('--max_new_tokens', type=int, default=100, help='Max tokens to generate')
     parser.add_argument('--control_question', type=str, default=None, help='Control question (e.g., "Can humans breathe underwater without equipment?")')
+    parser.add_argument('--model_key', type=str, default='llama',
+                       choices=list(MODEL_CONFIGS.keys()),
+                       help='Model key (default: llama)')
     args = parser.parse_args()
-    
+
+    model_key = args.model_key
+    config = get_config(model_key)
+
+    # Use model-appropriate default layers if user didn't specify
+    if args.layers == LAYERS:
+        args.layers = get_default_layers(model_key)
+
     # Load model
-    print("Loading model...", flush=True)
-    model_name = "meta-llama/Llama-3.1-8B-Instruct"
+    model_name = config["model_name"]
+    print(f"Loading model: {model_name}...", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
         torch_dtype=torch.bfloat16,
@@ -315,7 +329,7 @@ def main():
     )
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model.eval()
-    
+
     print(f"Model loaded: {model_name}", flush=True)
     
     # Determine concepts to test
@@ -338,10 +352,13 @@ def main():
             num_trials=args.num_trials,
             vec_type=args.vec_type,
             max_new_tokens=args.max_new_tokens,
-            control_question=args.control_question
+            control_question=args.control_question,
+            model_key=model_key
         )
         
-        save_results(results, concept, args.output_dir)
+        save_output_dir = str(Path(args.output_dir) / config["save_dir_key"])
+        Path(save_output_dir).mkdir(parents=True, exist_ok=True)
+        save_results(results, concept, save_output_dir)
         all_results[concept] = results
     
     # If running all concepts, also save aggregated results
@@ -370,7 +387,7 @@ def main():
             }
         
         # Save aggregated
-        agg_path = Path(args.output_dir) / 'position_detection_aggregated.pt'
+        agg_path = Path(args.output_dir) / config["save_dir_key"] / 'position_detection_aggregated.pt'
         torch.save({
             'summary': summary,
             'all_results': {c: {str(k): v for k, v in r.items()} for c, r in all_results.items()},

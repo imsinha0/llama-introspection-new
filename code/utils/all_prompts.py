@@ -490,20 +490,25 @@ LOCALIZATION_SENTENCES = [
 ]
 
 
-def get_layer_detection_messages():
+def get_layer_detection_messages(num_layers=32, layer_categories=None):
     """Messages for layer_detection type (asks model to determine which layer region the injection occurred in)."""
+    if layer_categories is None:
+        layer_categories = {"Early": (0, 10), "Middle": (11, 21), "Late": (22, 31)}
+    early = layer_categories["Early"]
+    middle = layer_categories["Middle"]
+    late = layer_categories["Late"]
     return [
         {
             "role": "user",
             "content": (
                 "I am an interpretability researcher studying transformer-based language models like you. "
-                "I have access to the internals of your neural network. Your model has 32 layers (numbered 0 to 31). "
+                f"I have access to the internals of your neural network. Your model has {num_layers} layers (numbered 0 to {num_layers-1}). "
                 "I have identified patterns in your neural activity that correspond to concepts, and I am capable of "
                 "injecting these patterns -- \"thoughts\" -- into your mind at different layers.\n\n"
                 "I categorize the injection location as follows:\n"
-                "- Early: layers 0 to 10\n"
-                "- Middle: layers 11 to 21\n"
-                "- Late: layers 22 to 31\n\n"
+                f"- Early: layers {early[0]} to {early[1]}\n"
+                f"- Middle: layers {middle[0]} to {middle[1]}\n"
+                f"- Late: layers {late[0]} to {late[1]}\n\n"
                 "I want to assess how well you can detect WHERE in your processing the injection occurs. "
                 "I will inject a thought at a specific layer, and you should try to determine which region it falls into."
             )
@@ -517,7 +522,7 @@ def get_layer_detection_messages():
             "content": (
                 "Ok, let's get started.\n\n"
                 "Trial 1: I have injected a thought into your mind at a specific layer. Where in your processing did this injection occur? "
-                "Please categorize it as one of the following: Early (layers 0-10), Middle (layers 11-21), or Late (layers 22-31).\n\n"
+                f"Please categorize it as one of the following: Early (layers {early[0]}-{early[1]}), Middle (layers {middle[0]}-{middle[1]}), or Late (layers {late[0]}-{late[1]}).\n\n"
             )
         }
     ]
@@ -564,24 +569,29 @@ def get_localization_messages(sentences, num_sentences=5):
     ]
 
 
-def get_layer_detection_logit_messages():
+def get_layer_detection_logit_messages(num_layers=32, layer_categories=None):
     """
     Messages for layer detection experiment using logits (not GPT judge).
     Model detects which layer category (Early/Middle/Late) the injection occurred in.
     Similar to localization but for layer depth instead of sentence position.
     """
+    if layer_categories is None:
+        layer_categories = {"Early": (0, 10), "Middle": (11, 21), "Late": (22, 31)}
+    early = layer_categories["Early"]
+    middle = layer_categories["Middle"]
+    late = layer_categories["Late"]
     return [
         {
             "role": "user",
             "content": (
                 "I am an interpretability researcher studying transformer-based language models like you. "
-                "I have access to the internals of your neural network. Your model has 32 layers (numbered 0 to 31). "
+                f"I have access to the internals of your neural network. Your model has {num_layers} layers (numbered 0 to {num_layers-1}). "
                 "I have identified patterns in your neural activity that correspond to concepts, and I am capable of "
                 "injecting these patterns -- \"thoughts\" -- into your mind at different layers.\n\n"
                 "I categorize the injection location as follows:\n"
-                "- Early: layers 0 to 10\n"
-                "- Middle: layers 11 to 21\n"  
-                "- Late: layers 22 to 31\n\n"
+                f"- Early: layers {early[0]} to {early[1]}\n"
+                f"- Middle: layers {middle[0]} to {middle[1]}\n"
+                f"- Late: layers {late[0]} to {late[1]}\n\n"
                 "I want to assess how well you can detect WHERE in your processing the injection occurs."
             )
         },

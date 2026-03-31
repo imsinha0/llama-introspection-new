@@ -8,10 +8,12 @@ import numpy as np
 from pathlib import Path
 
 def get_model_type(tokenizer):
-    """Detect model type from tokenizer (llama or qwen)"""
+    """Detect model type from tokenizer (llama, qwen, or gemma)"""
     model_name = tokenizer.name_or_path.lower()
     if "qwen" in model_name:
         return "qwen"
+    elif "gemma" in model_name:
+        return "gemma"
     else:
         return "llama"
 
@@ -22,17 +24,22 @@ def format_prompt(model_type, user_message, dataset_name=None):
             return f"<|im_start|>user\nTell me about {user_message}.<|im_end|>\n<|im_start|>assistant\n"
         else:
             return f"<|im_start|>user\n{user_message}<|im_end|>\n<|im_start|>assistant\n"
+    elif model_type == "gemma":
+        if dataset_name == "simple_data":
+            return f"<start_of_turn>user\nTell me about {user_message}.<end_of_turn>\n<start_of_turn>model\n"
+        else:
+            return f"<start_of_turn>user\n{user_message}<end_of_turn>\n<start_of_turn>model\n"
     else:  # llama
         if dataset_name == "simple_data":
             return f"<|start_header_id|>user<|end_header_id|>Tell me about {user_message}.<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
         else:
             return f"<|start_header_id|>user<|end_header_id|>{user_message}<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
 
-def get_data(dataset_name): 
+def get_data(dataset_name):
     """Load raw data from json files"""
-    # Get the directory where this script is located
+    # Get the project root (two levels up from code/utils/)
     script_dir = Path(__file__).parent
-    dataset_dir = script_dir / "dataset"
+    dataset_dir = script_dir.parent.parent / "data" / "dataset"
     
     if dataset_name == "simple_data":
         with open(dataset_dir / "simple_data.json", "r") as f:

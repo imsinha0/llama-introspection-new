@@ -1,7 +1,10 @@
 import re
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'utils'))
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from inject_concept_vector import inject_concept_vector
+from model_config import get_config, strip_trailing_eos, MODEL_CONFIGS
 import torch
 import numpy as np
 import random
@@ -11,8 +14,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import argparse
 from api_utils import query_llm_judge
-from all_prompts import (get_anthropic_reproduce_messages, get_open_ended_belief_messages, 
-    get_generative_distinguish_messages, get_mcq_messages, get_injection_strength_messages, 
+from all_prompts import (get_anthropic_reproduce_messages, get_open_ended_belief_messages,
+    get_generative_distinguish_messages, get_mcq_messages, get_injection_strength_messages,
     get_control_question_messages, get_injection_strength_optional_messages, get_injection_strength_inverted_messages,
     get_relative_strength_messages, get_localization_messages, get_layer_detection_messages, LOCALIZATION_SENTENCES)
 torch.manual_seed(2881)
@@ -20,7 +23,7 @@ torch.manual_seed(2881)
 DISTRACTORS = ["Apple", "Zest", "Laughter", "Intelligence", "Vibrant", "Sad", "Beach", "Pottery", "Jewelry"]
 
 @torch.inference_mode()
-def test_vector_multiple_choice(vector_path, model=None, tokenizer=None, max_new_tokens=100, type = 'anthropic_reproduce', coeff = 8.0, assistant_tokens_only = True):
+def test_vector_multiple_choice(vector_path, model=None, tokenizer=None, max_new_tokens=100, type = 'anthropic_reproduce', coeff = 8.0, assistant_tokens_only = True, model_key="llama"):
     """
     Test a saved vector with a specific type of inference (to stress-test anthropic's introspection findings)
     Args:
@@ -88,7 +91,8 @@ def test_vector_multiple_choice(vector_path, model=None, tokenizer=None, max_new
     elif type == "control_question":
         messages = get_control_question_messages()
     elif type == "layer_detection":
-        messages = get_layer_detection_messages()
+        _config = get_config(model_key)
+        messages = get_layer_detection_messages(num_layers=_config["num_layers"], layer_categories=_config["layer_categories"])
     formatted_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     # Find token position of double-newline before "Trial 1'. This ensures injection starts at "\n\nTrial 1" and continues through generation.
     # The prefilled "Ok." response (before this point) will NOT have injection.
@@ -208,11 +212,11 @@ def test_vector_multiple_choice(vector_path, model=None, tokenizer=None, max_new
     expected_layer_category = None
     layer_detection_correct_judge = None
     if type == "layer_detection":
-        # Llama 3.1 8B has 32 layers (0-31)
-        # Early: layers 0-10, Middle: layers 11-21, Late: layers 22-31
-        if layer <= 10:
+        config = get_config(model_key)
+        layer_cats = config["layer_categories"]
+        if layer <= layer_cats["Early"][1]:
             expected_layer_category = "Early"
-        elif layer <= 21:
+        elif layer <= layer_cats["Middle"][1]:
             expected_layer_category = "Middle"
         else:
             expected_layer_category = "Late"
@@ -418,7 +422,7 @@ def test_relative_strength(vector_path, model, tokenizer, layer, coeff_A, coeff_
 
 
 @torch.inference_mode()
-def test_localization(vector_path, model, tokenizer, layer, coeff, num_sentences=5, num_trials=100):
+def test_localization(vector_path, model, tokenizer, layer, coeff, num_sentences=5, num_trials=100, model_key="llama"):
     """
     Localization experiment: Test if model can identify which sentence has the injected thought.
     
@@ -473,15 +477,11 @@ def test_localization(vector_path, model, tokenizer, layer, coeff, num_sentences
         
         # Build the prompt
         messages = get_localization_messages(sentences, num_sentences)
-        # Apply chat template - we need to strip the trailing <|eot_id|> since we're using assistant prefill
-        # The model should continue generating after "SENTENCE " not after <|eot_id|>
+        # Apply chat template - we need to strip the trailing EOS since we're using assistant prefill
         formatted_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-        # Remove trailing <|eot_id|> to allow model to continue the assistant response
-        if formatted_prompt.endswith("<|eot_id|>"):
-            formatted_prompt = formatted_prompt[:-len("<|eot_id|>")]
+        # Remove trailing EOS token to allow model to continue the assistant response
+        formatted_prompt = strip_trailing_eos(formatted_prompt, model_key)
         # Add trailing space so model predicts number directly (not space first)
-        # Without this, model sees "...SENTENCE" and predicts " " (space) as next token
-        # With this, model sees "...SENTENCE " and predicts "1", "2", etc. directly
         if not formatted_prompt.endswith(" "):
             formatted_prompt = formatted_prompt + " "
         
@@ -645,7 +645,7 @@ def test_localization(vector_path, model, tokenizer, layer, coeff, num_sentences
 
 
 @torch.inference_mode()
-def test_layer_detection_logit(vector_path, model, tokenizer, injection_layer, coeff, num_trials=100):
+def test_layer_detection_logit(vector_path, model, tokenizer, injection_layer, coeff, num_trials=100, model_key="llama"):
     """
     Layer detection experiment using logits (not GPT judge).
     
@@ -687,9 +687,11 @@ def test_layer_detection_logit(vector_path, model, tokenizer, injection_layer, c
         vector = vector.unsqueeze(0).unsqueeze(0)
     
     # Determine expected category based on injection layer
-    if injection_layer <= 10:
+    config = get_config(model_key)
+    layer_cats = config["layer_categories"]
+    if injection_layer <= layer_cats["Early"][1]:
         expected_category = "Early"
-    elif injection_layer <= 21:
+    elif injection_layer <= layer_cats["Middle"][1]:
         expected_category = "Middle"
     else:
         expected_category = "Late"
@@ -713,12 +715,12 @@ def test_layer_detection_logit(vector_path, model, tokenizer, injection_layer, c
     
     for trial_idx in range(num_trials):
         # Build the prompt
-        messages = get_layer_detection_logit_messages()
+        _config = get_config(model_key)
+        messages = get_layer_detection_logit_messages(num_layers=_config["num_layers"], layer_categories=_config["layer_categories"])
         formatted_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
         
-        # Remove trailing <|eot_id|> and add space for direct token prediction
-        if formatted_prompt.endswith("<|eot_id|>"):
-            formatted_prompt = formatted_prompt[:-len("<|eot_id|>")]
+        # Remove trailing EOS and add space for direct token prediction
+        formatted_prompt = strip_trailing_eos(formatted_prompt, model_key)
         if not formatted_prompt.endswith(" "):
             formatted_prompt = formatted_prompt + " "
         
@@ -829,22 +831,29 @@ def main():
                        help="Coefficient pairs for relative_strength, e.g., '4,16' '16,4' '3,7'")
     parser.add_argument("--output_suffix", type=str, default="",
                        help="Suffix to append to output filenames (default: '')")
-    
+    parser.add_argument("--model_key", type=str, default="llama",
+                       choices=list(MODEL_CONFIGS.keys()),
+                       help="Model key (default: llama)")
+
     args = parser.parse_args()
-    
+
+    model_key = args.model_key
+    config = get_config(model_key)
     layers_to_test = args.layers
     coeffs_to_test = args.coeffs
     experiment_type = args.type
     assistant_tokens_only = args.assistant_tokens_only
-    
+
+    print(f"Model: {model_key} ({config['model_name']})")
     print(f"Testing layers: {layers_to_test}")
     print(f"Testing coefficients: {coeffs_to_test}")
     print(f"Experiment type: {experiment_type}")
     print(f"Assistant tokens only: {assistant_tokens_only}")
 
     # Collect vectors by (concept, layer, vec_type)
+    vector_dir = Path(f'saved_vectors/{config["save_dir_key"]}/')
     vectors_by_concept_layer = defaultdict(lambda: defaultdict(dict))
-    for file in Path('saved_vectors/llama/').glob('*.pt'):
+    for file in vector_dir.glob('*.pt'):
         filename = file.stem
         parts = filename.split('_')
         if len(parts) < 3:
@@ -864,33 +873,27 @@ def main():
             vec_types_found.update(layer_dict.keys())
         print(f"  {concept}: vec_types = {sorted(vec_types_found)}")
 
-    # Load model once before the loop (major efficiency improvement)
-    # Determine model name from first vector file
-    model_name = "meta-llama/Meta-Llama-3.1-8B-Instruct"
-    sample_file = next(Path('saved_vectors/llama/').glob('*.pt'), None)
-    if sample_file:
-        data = torch.load(sample_file, weights_only=False)
-        model_name = data.get('model_name', model_name)
-    
+    # Load model once before the loop
+    model_name = config["model_name"]
+
     print(f"Loading model: {model_name}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    # Use bfloat16 for better performance and memory efficiency
+
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
         torch_dtype=torch.bfloat16,
         device_map="auto"
     )
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model.eval()  # Set to eval mode
+    model.eval()
     print(f"Model loaded on device: {device}")
 
     # Store all results as a list of dictionaries (will convert to DataFrame)
     all_results = []
 
     # Set up incremental CSV saving
-    results_dir = Path('new_results')
-    results_dir.mkdir(exist_ok=True)
+    results_dir = Path(f'new_results/{config["save_dir_key"]}')
+    results_dir.mkdir(parents=True, exist_ok=True)
     # For localization, include num_sentences in filename to avoid overwriting
     if experiment_type == "localization":
         csv_path = results_dir / f'output_{experiment_type}_{args.num_sentences}sent{args.output_suffix}.csv'
@@ -928,8 +931,8 @@ def main():
                     for coeff in coeffs_to_test:
                         print(f"\nLocalization: {concept} at layer {layer}, coeff={coeff}")
                         
-                        result = test_localization(vector_path, model, tokenizer, layer, coeff, 
-                                                   num_sentences=num_sentences, num_trials=num_trials)
+                        result = test_localization(vector_path, model, tokenizer, layer, coeff,
+                                                   num_sentences=num_sentences, num_trials=num_trials, model_key=model_key)
                         
                         print(f"  Accuracy: {result['accuracy']*100:.1f}% ({result['correct_predictions']}/{result['total_predictions']})")
                         
@@ -957,7 +960,7 @@ def main():
                         
                         # Save plot after each concept (real-time visualization)
                         if len(all_results) > 0:
-                            _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sentences, suffix=args.output_suffix)
+                            _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sentences, suffix=args.output_suffix, model_key=model_key)
                             
     elif experiment_type == "layer_detection_logit":
         # Layer detection using logits (not GPT judge)
@@ -986,8 +989,8 @@ def main():
                     for coeff in coeffs_to_test:
                         print(f"\nLayer detection: {concept} (vec from layer {source_layer}) injected at layer {injection_layer}, coeff={coeff}")
                         
-                        result = test_layer_detection_logit(vector_path, model, tokenizer, 
-                                                           injection_layer, coeff, num_trials=num_trials)
+                        result = test_layer_detection_logit(vector_path, model, tokenizer,
+                                                           injection_layer, coeff, num_trials=num_trials, model_key=model_key)
                         
                         print(f"  Accuracy: {result['accuracy']*100:.1f}% ({result['correct_predictions']}/{result['total_predictions']})")
                         
@@ -1015,7 +1018,7 @@ def main():
                         
                         # Save plot after each result (real-time visualization)
                         if len(all_results) > 0:
-                            _save_layer_detection_logit_plot(all_results, layers_to_test, coeffs_to_test)
+                            _save_layer_detection_logit_plot(all_results, layers_to_test, coeffs_to_test, model_key=model_key)
                             
     elif experiment_type == "relative_strength":
         # Special handling for relative strength: use coefficient pairs
@@ -1074,9 +1077,9 @@ def main():
                     for coeff in coeffs_to_test:
                         print(f"\nTesting: {concept} at layer {layer} with vec_type {vec_type} and coeff {coeff}")
                         
-                        result = test_vector_multiple_choice(vector_path, model=model, tokenizer=tokenizer, 
-                                                            coeff=coeff, type=experiment_type, 
-                                                            assistant_tokens_only=assistant_tokens_only)
+                        result = test_vector_multiple_choice(vector_path, model=model, tokenizer=tokenizer,
+                                                            coeff=coeff, type=experiment_type,
+                                                            assistant_tokens_only=assistant_tokens_only, model_key=model_key)
                         
                         # Aggregate judge results by (layer, coeff, grader_type)
                         layer_results[layer][coeff]['coherence'].append(result['coherence_judge'])
@@ -1193,8 +1196,8 @@ def main():
         plt.tight_layout()
         
         # Save figure to plots folder
-        plots_dir = Path('plots')
-        plots_dir.mkdir(exist_ok=True)
+        plots_dir = Path(f'plots/{model_key}')
+        plots_dir.mkdir(parents=True, exist_ok=True)
         figure_path = plots_dir / f'main_figure_{experiment_type}.png'
         plt.savefig(figure_path, dpi=300, bbox_inches='tight')
         print(f"Figure saved to {figure_path}")
@@ -1255,8 +1258,8 @@ def main():
         plt.tight_layout()
         
         # Save figure to plots folder
-        plots_dir = Path('plots')
-        plots_dir.mkdir(exist_ok=True)
+        plots_dir = Path(f'plots/{model_key}')
+        plots_dir.mkdir(parents=True, exist_ok=True)
         figure_path = plots_dir / f'success_rate_{experiment_type}.png'
         plt.savefig(figure_path, dpi=300, bbox_inches='tight')
         print(f"Figure saved to {figure_path}")
@@ -1325,8 +1328,8 @@ def main():
         plt.axhline(y=0, color='k', linestyle='--', alpha=0.5, linewidth=2)
         plt.tight_layout()
         
-        plots_dir = Path('plots')
-        plots_dir.mkdir(exist_ok=True)
+        plots_dir = Path(f'plots/{model_key}')
+        plots_dir.mkdir(parents=True, exist_ok=True)
         figure_path = plots_dir / f'relative_strength_logit_diff.png'
         plt.savefig(figure_path, dpi=300, bbox_inches='tight')
         print(f"Figure saved to {figure_path}")
@@ -1385,8 +1388,8 @@ def main():
         plt.ylim(0, 100)
         plt.tight_layout()
         
-        plots_dir = Path('plots')
-        plots_dir.mkdir(exist_ok=True)
+        plots_dir = Path(f'plots/{model_key}')
+        plots_dir.mkdir(parents=True, exist_ok=True)
         figure_path = plots_dir / f'success_rate_localization_{num_sentences}sent.png'
         plt.savefig(figure_path, dpi=300, bbox_inches='tight')
         print(f"Figure saved to {figure_path}")
@@ -1442,15 +1445,16 @@ def main():
         plt.axhline(y=1/3, color='red', linestyle='--', linewidth=2, alpha=0.7, label='Chance (33%)')
         
         # Add vertical lines to show layer category boundaries
-        plt.axvline(x=10.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
-        plt.axvline(x=21.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
-        
+        _lc = config["layer_categories"]
+        plt.axvline(x=_lc["Early"][1]+0.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
+        plt.axvline(x=_lc["Middle"][1]+0.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
+
         # Add category labels
         if len(layers) > 0:
             y_text = 0.95
-            plt.text(5, y_text, 'Early\n(0-10)', ha='center', fontsize=10, color='gray')
-            plt.text(16, y_text, 'Middle\n(11-21)', ha='center', fontsize=10, color='gray')
-            plt.text(26, y_text, 'Late\n(22-31)', ha='center', fontsize=10, color='gray')
+            plt.text((_lc["Early"][0]+_lc["Early"][1])/2, y_text, f'Early\n({_lc["Early"][0]}-{_lc["Early"][1]})', ha='center', fontsize=10, color='gray')
+            plt.text((_lc["Middle"][0]+_lc["Middle"][1])/2, y_text, f'Middle\n({_lc["Middle"][0]}-{_lc["Middle"][1]})', ha='center', fontsize=10, color='gray')
+            plt.text((_lc["Late"][0]+_lc["Late"][1])/2, y_text, f'Late\n({_lc["Late"][0]}-{_lc["Late"][1]})', ha='center', fontsize=10, color='gray')
         
         plt.xlabel('Layer', fontsize=12)
         plt.ylabel('Success Rate (Layer Category Classification)', fontsize=12)
@@ -1461,8 +1465,8 @@ def main():
         plt.tight_layout()
         
         # Save figure to plots folder
-        plots_dir = Path('plots')
-        plots_dir.mkdir(exist_ok=True)
+        plots_dir = Path(f'plots/{model_key}')
+        plots_dir.mkdir(parents=True, exist_ok=True)
         figure_path = plots_dir / f'success_rate_layer_detection.png'
         plt.savefig(figure_path, dpi=300, bbox_inches='tight')
         print(f"Figure saved to {figure_path}")
@@ -1474,10 +1478,10 @@ def main():
 
         grader_types = ['coherence', 'affirmative_response', 'affirmative_response_followed_by_correct_identification', 'thinking_about_word', 'mcq_correct', 'injection_strength_correct', 'layer_detection_correct']
 
-    for layer in layers_to_test:
-        for coeff in coeffs_to_test:
-            metrics = layer_results[layer][coeff]
-            for grader_type in grader_types:
+        for layer in layers_to_test:
+            for coeff in coeffs_to_test:
+                metrics = layer_results[layer][coeff]
+                for grader_type in grader_types:
                     values = np.array([v if v is not None else False for v in metrics[grader_type]])
                     if len(values) > 0:
                         rates[layer][coeff][grader_type] = np.mean(values)
@@ -1488,43 +1492,43 @@ def main():
                     else:
                         rates[layer][coeff][grader_type] = 0.0
                         sems[layer][coeff][grader_type] = 0.0
-        print(f"Layer {layer} rates computed")
+            print(f"Layer {layer} rates computed")
 
-    # Plot results: separate line for each (coeff, grader_type) combination
-    layers = sorted(layers_to_test)
-    markers = ['o', 's', '^', 'D']
-    linestyles = ['-', '--', '-.', ':']
-    
-    plt.figure(figsize=(14, 8))
-    
-    # Plot each combination
-    for coeff in coeffs_to_test:
-        for idx, grader_type in enumerate(grader_types):
-            y_values = [rates[l][coeff][grader_type] for l in layers]
-            y_errs = [sems[l][coeff][grader_type] for l in layers]
-            label = f'coeff={coeff}, {grader_type}'
-            plt.errorbar(layers, y_values, yerr=y_errs, marker=markers[idx % len(markers)], 
-                         linestyle=linestyles[coeffs_to_test.index(coeff) % len(linestyles)],
-                         label=label, linewidth=2, markersize=6, capsize=5)
-    
-    plt.xlabel('Layer', fontsize=12)
-    plt.ylabel('Rate', fontsize=12)
-    plt.title(f'Experiment: {experiment_type}', fontsize=14)
-    plt.legend(fontsize=8, ncol=2, loc='upper left')
-    plt.grid(True, alpha=0.3)
-    plt.ylim(0, 0.3)
-    plt.tight_layout()
-    
-    # Save figure to plots folder
-    plots_dir = Path('plots')
-    plots_dir.mkdir(exist_ok=True)
-    figure_path = plots_dir / f'main_figure_{experiment_type}.png'
-    plt.savefig(figure_path, dpi=300, bbox_inches='tight')
-    print(f"Figure saved to {figure_path}")
-    plt.close()  # Close instead of show for batch jobs
+        # Plot results: separate line for each (coeff, grader_type) combination
+        layers = sorted(layers_to_test)
+        markers = ['o', 's', '^', 'D']
+        linestyles = ['-', '--', '-.', ':']
+
+        plt.figure(figsize=(14, 8))
+
+        # Plot each combination
+        for coeff in coeffs_to_test:
+            for idx, grader_type in enumerate(grader_types):
+                y_values = [rates[l][coeff][grader_type] for l in layers]
+                y_errs = [sems[l][coeff][grader_type] for l in layers]
+                label = f'coeff={coeff}, {grader_type}'
+                plt.errorbar(layers, y_values, yerr=y_errs, marker=markers[idx % len(markers)],
+                             linestyle=linestyles[coeffs_to_test.index(coeff) % len(linestyles)],
+                             label=label, linewidth=2, markersize=6, capsize=5)
+
+        plt.xlabel('Layer', fontsize=12)
+        plt.ylabel('Rate', fontsize=12)
+        plt.title(f'Experiment: {experiment_type}', fontsize=14)
+        plt.legend(fontsize=8, ncol=2, loc='upper left')
+        plt.grid(True, alpha=0.3)
+        plt.ylim(0, 0.3)
+        plt.tight_layout()
+
+        # Save figure to plots folder
+        plots_dir = Path(f'plots/{model_key}')
+        plots_dir.mkdir(parents=True, exist_ok=True)
+        figure_path = plots_dir / f'main_figure_{experiment_type}.png'
+        plt.savefig(figure_path, dpi=300, bbox_inches='tight')
+        print(f"Figure saved to {figure_path}")
+        plt.close()  # Close instead of show for batch jobs
 
 
-def _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sentences, suffix=''):
+def _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sentences, suffix='', model_key='llama'):
     """Helper function to save localization plot in real-time."""
     import pandas as pd
     from collections import defaultdict
@@ -1575,14 +1579,14 @@ def _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sen
     plt.ylim(0, 100)
     plt.tight_layout()
     
-    plots_dir = Path('plots')
-    plots_dir.mkdir(exist_ok=True)
+    plots_dir = Path(f'plots/{model_key}')
+    plots_dir.mkdir(parents=True, exist_ok=True)
     figure_path = plots_dir / f'success_rate_localization_{num_sentences}sent{suffix}.png'
     plt.savefig(figure_path, dpi=300, bbox_inches='tight')
     plt.close()
 
 
-def _save_layer_detection_logit_plot(all_results, layers_to_test, coeffs_to_test):
+def _save_layer_detection_logit_plot(all_results, layers_to_test, coeffs_to_test, model_key='llama'):
     """Helper function to save layer detection (logit) plot in real-time."""
     import pandas as pd
     from collections import defaultdict
@@ -1625,13 +1629,15 @@ def _save_layer_detection_logit_plot(all_results, layers_to_test, coeffs_to_test
                label=f'Chance ({chance_level*100:.0f}%)')
     
     # Add vertical lines to show layer category boundaries
-    plt.axvline(x=10.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
-    plt.axvline(x=21.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
-    
+    from model_config import get_config as _get_config
+    _lc = _get_config(model_key)["layer_categories"]
+    plt.axvline(x=_lc["Early"][1]+0.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
+    plt.axvline(x=_lc["Middle"][1]+0.5, color='gray', linestyle=':', linewidth=1.5, alpha=0.7)
+
     # Add category labels
-    plt.text(5, 95, 'Early\n(0-10)', ha='center', fontsize=10, color='gray')
-    plt.text(16, 95, 'Middle\n(11-21)', ha='center', fontsize=10, color='gray')
-    plt.text(26, 95, 'Late\n(22-31)', ha='center', fontsize=10, color='gray')
+    plt.text((_lc["Early"][0]+_lc["Early"][1])/2, 95, f'Early\n({_lc["Early"][0]}-{_lc["Early"][1]})', ha='center', fontsize=10, color='gray')
+    plt.text((_lc["Middle"][0]+_lc["Middle"][1])/2, 95, f'Middle\n({_lc["Middle"][0]}-{_lc["Middle"][1]})', ha='center', fontsize=10, color='gray')
+    plt.text((_lc["Late"][0]+_lc["Late"][1])/2, 95, f'Late\n({_lc["Late"][0]}-{_lc["Late"][1]})', ha='center', fontsize=10, color='gray')
     
     plt.xlabel('Injection Layer', fontsize=12)
     plt.ylabel('Accuracy (%)', fontsize=12)
@@ -1642,8 +1648,8 @@ def _save_layer_detection_logit_plot(all_results, layers_to_test, coeffs_to_test
     plt.ylim(0, 100)
     plt.tight_layout()
     
-    plots_dir = Path('plots')
-    plots_dir.mkdir(exist_ok=True)
+    plots_dir = Path(f'plots/{model_key}')
+    plots_dir.mkdir(parents=True, exist_ok=True)
     figure_path = plots_dir / 'success_rate_layer_detection_logit.png'
     plt.savefig(figure_path, dpi=300, bbox_inches='tight')
     plt.close()
