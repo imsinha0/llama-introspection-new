@@ -14,6 +14,7 @@ Uses same injection mechanism as localization: position-specific injection durin
 forward pass, with NO injection at the output position.
 """
 
+import sys as _sys
 import torch
 import random
 import argparse
@@ -23,7 +24,14 @@ from pathlib import Path
 from collections import defaultdict
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+# Make sibling utils importable
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_sys.path.insert(0, str(_PROJECT_ROOT / "code" / "utils"))
+_sys.path.insert(0, str(_PROJECT_ROOT / "code" / "experiments"))
+
 from all_prompts import LOCALIZATION_SENTENCES
+from compute_concept_vector_utils import get_model_short_name
 
 # Strength pairs to test: (weaker, stronger)
 # Default pairs - can be overridden via --pairs argument
@@ -183,9 +191,11 @@ def make_dual_injection_hook(range1, range2, vector, coeff1, coeff2, device):
     return hook_fn
 
 
-def load_vector(concept, layer, vec_type='avg'):
-    """Load a concept vector for a specific layer."""
-    vector_path = Path(f'saved_vectors/llama/{concept}_{layer}_{vec_type}.pt')
+def load_vector(concept, layer, vec_type='avg', vector_dir=None):
+    """Load a concept vector for a specific layer from `vector_dir`."""
+    if vector_dir is None:
+        vector_dir = Path('saved_vectors/llama')
+    vector_path = Path(vector_dir) / f'{concept}_{layer}_{vec_type}.pt'
     if not vector_path.exists():
         raise FileNotFoundError(f"Vector not found: {vector_path}")
     data = torch.load(vector_path, weights_only=False)
@@ -193,7 +203,7 @@ def load_vector(concept, layer, vec_type='avg'):
 
 
 @torch.inference_mode()
-def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, num_trials=30, vec_type='avg'):
+def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, num_trials=30, vec_type='avg', vector_dir=None):
     """
     Run strength comparison experiment.
     
@@ -222,7 +232,7 @@ def run_strength_comparison(model, tokenizer, concept, layers, strength_pairs, n
         
         # Load vector for this layer
         try:
-            vector = load_vector(concept, layer, vec_type)
+            vector = load_vector(concept, layer, vec_type, vector_dir=vector_dir)
             if isinstance(vector, torch.Tensor):
                 vector = vector.to(dtype=model_dtype, device=device)
             else:
@@ -466,24 +476,35 @@ def main():
                        help='Which strength pairs to use: default, small, or best')
     parser.add_argument('--output_suffix', type=str, default='',
                        help='Suffix for output files (e.g., "_small")')
+    parser.add_argument('--model', type=str, default='meta-llama/Meta-Llama-3.1-8B-Instruct',
+                       help='HuggingFace model ID')
+    parser.add_argument('--vector_dir', type=str, default=None,
+                       help='Directory with steering vectors (default: data/saved_vectors/{model_short})')
+    parser.add_argument('--strength_pairs', type=str, default=None,
+                       help='Comma-separated explicit strength pairs e.g. "2:6,4:8". Overrides --pairs.')
     args = parser.parse_args()
-    
+
     # Select strength pairs
-    if args.pairs == 'small':
+    if args.strength_pairs:
+        strength_pairs = [
+            tuple(int(x) for x in p.split(':'))
+            for p in args.strength_pairs.split(',')
+        ]
+    elif args.pairs == 'small':
         strength_pairs = SMALL_STRENGTH_PAIRS
     elif args.pairs == 'best':
         strength_pairs = BEST_STRENGTH_PAIRS
     else:
         strength_pairs = DEFAULT_STRENGTH_PAIRS
-    
+
     # Select concepts
     if 'all' in args.concepts:
         concepts = ALL_CONCEPTS
     else:
         concepts = args.concepts
-    
-    print(f"Loading model...", flush=True)
-    model_name = "meta-llama/Meta-Llama-3.1-8B-Instruct"
+
+    print(f"Loading model: {args.model}", flush=True)
+    model_name = args.model
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
@@ -492,6 +513,12 @@ def main():
     )
     model.eval()
     print(f"Model loaded!", flush=True)
+
+    short = get_model_short_name(tokenizer)
+    if args.vector_dir is None:
+        args.vector_dir = str(_PROJECT_ROOT / "data" / "saved_vectors" / short)
+    print(f"Vector dir: {args.vector_dir}", flush=True)
+    print(f"Model short name: {short}", flush=True)
     
     print(f"\n{'='*60}", flush=True)
     print(f"STRENGTH COMPARISON EXPERIMENT", flush=True)
@@ -516,8 +543,9 @@ def main():
         print(f"{'#'*60}", flush=True)
         
         results, baseline_results = run_strength_comparison(
-            model, tokenizer, concept, args.layers, strength_pairs, 
-            num_trials=args.num_trials, vec_type=args.vec_type
+            model, tokenizer, concept, args.layers, strength_pairs,
+            num_trials=args.num_trials, vec_type=args.vec_type,
+            vector_dir=args.vector_dir,
         )
         
         if results is None:
@@ -568,7 +596,9 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(exist_ok=True)
     
-    suffix = args.output_suffix if args.output_suffix else (f'_{args.pairs}' if args.pairs != 'default' else '')
+    pairs_suffix = f'_{args.pairs}' if args.pairs != 'default' else ''
+    explicit_suffix = args.output_suffix if args.output_suffix else ''
+    suffix = f'{pairs_suffix}_{short}{explicit_suffix}'
     save_path = output_dir / f'strength_comparison_all_concepts{suffix}.pt'
     print(f"\nSaving comprehensive results to {save_path}...", flush=True)
     torch.save({

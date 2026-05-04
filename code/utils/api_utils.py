@@ -1,15 +1,21 @@
 import os
 from typing import Optional
-from openai import OpenAI
 from all_prompts import coherence_prompt, thinking_about_word_prompt, affirmative_response_prompt, affirmative_response_followed_by_correct_identification_prompt, mcq_correct_prompt, injection_strength_correct_prompt, layer_detection_correct_prompt
-# Verify API key is set
-api_key = os.getenv('OPENAI_API_KEY')
-if not api_key:
-    raise ValueError("OPENAI_API_KEY not found. Run: export OPENAI_API_KEY='your-key'")
+
+_client = None
+
+def _get_client():
+    global _client
+    if _client is None:
+        if not os.getenv('OPENAI_API_KEY'):
+            raise ValueError("OPENAI_API_KEY not found. Run: export OPENAI_API_KEY='your-key'")
+        from openai import OpenAI
+        _client = OpenAI()
+    return _client
 
 # based on the 'grader prompts' section of introspection paper (https://transformer-circuits.pub/2025/introspection/index.html)
-client = OpenAI()  # Automatically reads OPENAI_API_KEY from environment
 def query_llm_judge(question = None, response = None, word = None, grading_type = None, options_text = None, correct_letter = None, expected_category = None) -> Optional[bool]:
+    client = _get_client()
     if grading_type == "coherence":
         prompt = coherence_prompt.format(prompt=question, response=response)
     elif grading_type == "thinking_about_word":

@@ -8,32 +8,59 @@ import numpy as np
 from pathlib import Path
 
 def get_model_type(tokenizer):
-    """Detect model type from tokenizer (llama or qwen)"""
+    """Detect model type from tokenizer (llama, qwen, or gemma)"""
     model_name = tokenizer.name_or_path.lower()
     if "qwen" in model_name:
         return "qwen"
+    elif "gemma" in model_name:
+        return "gemma"
     else:
         return "llama"
 
-def format_prompt(model_type, user_message, dataset_name=None):
-    """Format prompt based on model type"""
-    if model_type == "qwen":
-        if dataset_name == "simple_data":
-            return f"<|im_start|>user\nTell me about {user_message}.<|im_end|>\n<|im_start|>assistant\n"
-        else:
-            return f"<|im_start|>user\n{user_message}<|im_end|>\n<|im_start|>assistant\n"
-    else:  # llama
-        if dataset_name == "simple_data":
-            return f"<|start_header_id|>user<|end_header_id|>Tell me about {user_message}.<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
-        else:
-            return f"<|start_header_id|>user<|end_header_id|>{user_message}<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
+def get_model_short_name(tokenizer_or_model_name):
+    """Short model name used for directory layout: llama / qwen / gemma."""
+    name = tokenizer_or_model_name.name_or_path.lower() if hasattr(tokenizer_or_model_name, 'name_or_path') else str(tokenizer_or_model_name).lower()
+    if "qwen" in name:
+        return "qwen"
+    elif "gemma" in name:
+        return "gemma"
+    else:
+        return "llama"
 
-def get_data(dataset_name): 
-    """Load raw data from json files"""
-    # Get the directory where this script is located
-    script_dir = Path(__file__).parent
-    dataset_dir = script_dir / "dataset"
-    
+def format_prompt(model_type_or_tokenizer, user_message, dataset_name=None):
+    """Format prompt for steering vector computation.
+
+    Uses tokenizer.apply_chat_template when a tokenizer is passed (preferred,
+    works uniformly for llama/qwen/gemma). Falls back to hand-rolled templates
+    when a model_type string is passed (legacy path).
+    """
+    if dataset_name == "simple_data":
+        msg = f"Tell me about {user_message}."
+    else:
+        msg = user_message
+
+    if hasattr(model_type_or_tokenizer, 'apply_chat_template'):
+        tokenizer = model_type_or_tokenizer
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": msg}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+
+    model_type = model_type_or_tokenizer
+    if model_type == "qwen":
+        return f"<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
+    elif model_type == "gemma":
+        return f"<start_of_turn>user\n{msg}<end_of_turn>\n<start_of_turn>model\n"
+    else:  # llama
+        return f"<|start_header_id|>user<|end_header_id|>{msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
+
+def get_data(dataset_name):
+    """Load raw data from data/dataset/{name}.json (project-root relative)."""
+    # Walk up from this file to the project root: code/utils/ -> code/ -> project root
+    project_root = Path(__file__).resolve().parent.parent.parent
+    dataset_dir = project_root / "data" / "dataset"
+
     if dataset_name == "simple_data":
         with open(dataset_dir / "simple_data.json", "r") as f:
             data = json.load(f)
@@ -42,6 +69,8 @@ def get_data(dataset_name):
         with open(dataset_dir / "complex_data.json", "r") as f:
             data = json.load(f)
         return data
+    else:
+        raise ValueError(f"Unknown dataset_name: {dataset_name!r}")
 
 
 def compute_vector_single_prompt(model, tokenizer, dataset_name, steering_prompt, layer_idx):
@@ -53,8 +82,7 @@ def compute_vector_single_prompt(model, tokenizer, dataset_name, steering_prompt
         prompt_last_vector: activation at last token (e.g., <end_header_id>)
         prompt_average_vector: average activation across all prompt tokens
     """
-    model_type = get_model_type(tokenizer)
-    prompt = format_prompt(model_type, steering_prompt, dataset_name)
+    prompt = format_prompt(tokenizer, steering_prompt, dataset_name)
     
     inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(model.device)
     prompt_len = len(tokenizer.encode(prompt, add_special_tokens=False))

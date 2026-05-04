@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.venv/
+data/saved_vectors/llama_old_backup/
+.python-version

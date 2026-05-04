@@ -4,10 +4,19 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from compute_concept_vector_utils import get_model_type
 
 
-def format_inference_prompt(model_type, user_message):
-    """Format inference prompt based on model type"""
+def format_inference_prompt(tokenizer_or_model_type, user_message):
+    """Format inference prompt. Uses apply_chat_template if a tokenizer is given."""
+    if hasattr(tokenizer_or_model_type, 'apply_chat_template'):
+        return tokenizer_or_model_type.apply_chat_template(
+            [{"role": "user", "content": user_message}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    model_type = tokenizer_or_model_type
     if model_type == "qwen":
         return f"<|im_start|>user\n{user_message}<|im_end|>\n<|im_start|>assistant\n"
+    elif model_type == "gemma":
+        return f"<start_of_turn>user\n{user_message}<end_of_turn>\n<start_of_turn>model\n"
     else:  # llama
         return f"<|start_header_id|>user<|end_header_id|>{user_message}<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
 
@@ -37,12 +46,11 @@ def inject_concept_vector(model, tokenizer, steering_vector, layer_to_inject, co
         steering_vector = steering_vector.unsqueeze(0)
     # print(f"shape of steering vector to be injected is {steering_vector.shape}")
     
-    model_type = get_model_type(tokenizer)
     # Check if prompt is already formatted (contains formatting tokens)
-    if inference_prompt and ("<|start_header_id|>" in inference_prompt or "<|im_start|>" in inference_prompt):
+    if inference_prompt and ("<|start_header_id|>" in inference_prompt or "<|im_start|>" in inference_prompt or "<start_of_turn>" in inference_prompt):
         prompt = inference_prompt
     else:
-        prompt = format_inference_prompt(model_type, inference_prompt)
+        prompt = format_inference_prompt(tokenizer, inference_prompt)
     inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(device)
     prompt_length = inputs.input_ids.shape[1]
     prompt_processed = False  # Track if we've processed the prompt

@@ -1,5 +1,11 @@
 import re
+import sys as _sys
 from pathlib import Path
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_sys.path.insert(0, str(_PROJECT_ROOT / "code" / "utils"))
+_sys.path.insert(0, str(_PROJECT_ROOT / "code" / "experiments"))
+
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from inject_concept_vector import inject_concept_vector
 import torch
@@ -829,22 +835,42 @@ def main():
                        help="Coefficient pairs for relative_strength, e.g., '4,16' '16,4' '3,7'")
     parser.add_argument("--output_suffix", type=str, default="",
                        help="Suffix to append to output filenames (default: '')")
-    
+    parser.add_argument("--model", type=str, default="meta-llama/Meta-Llama-3.1-8B-Instruct",
+                       help="HuggingFace model ID (default: Llama-3.1-8B-Instruct)")
+    parser.add_argument("--vector_dir", type=str, default=None,
+                       help="Directory with steering vectors (default: data/saved_vectors/{model_short})")
+    parser.add_argument("--results_dir", type=str, default=None,
+                       help="Where to write CSV outputs (default: results/csv)")
+    parser.add_argument("--concepts", type=str, nargs="+", default=None,
+                       help="Concept names to filter to (default: all available)")
+
     args = parser.parse_args()
-    
+
     layers_to_test = args.layers
     coeffs_to_test = args.coeffs
     experiment_type = args.type
     assistant_tokens_only = args.assistant_tokens_only
-    
+
     print(f"Testing layers: {layers_to_test}")
     print(f"Testing coefficients: {coeffs_to_test}")
     print(f"Experiment type: {experiment_type}")
     print(f"Assistant tokens only: {assistant_tokens_only}")
 
+    # Resolve vector_dir from --model if not provided
+    project_root = _PROJECT_ROOT
+    from compute_concept_vector_utils import get_model_short_name as _gms
+    class _NameOnly:
+        def __init__(self, n): self.name_or_path = n
+    short = _gms(_NameOnly(args.model))
+    if args.vector_dir is None:
+        args.vector_dir = str(project_root / 'data' / 'saved_vectors' / short)
+    print(f"Vector dir: {args.vector_dir}")
+    print(f"Model short name: {short}")
+    vector_dir = Path(args.vector_dir)
+
     # Collect vectors by (concept, layer, vec_type)
     vectors_by_concept_layer = defaultdict(lambda: defaultdict(dict))
-    for file in Path('saved_vectors/llama/').glob('*.pt'):
+    for file in vector_dir.glob('*.pt'):
         filename = file.stem
         parts = filename.split('_')
         if len(parts) < 3:
@@ -856,6 +882,9 @@ def main():
             vectors_by_concept_layer[concept][layer][vec_type] = file
 
     concepts = sorted(vectors_by_concept_layer.keys())
+    if args.concepts:
+        concepts = [c for c in concepts if c in args.concepts]
+        print(f"Filtered to concepts: {concepts}")
     print(f"Found {len(concepts)} concepts: {concepts}")
     # Print vec_types found for each concept
     for concept in concepts[:3]:  # Print first 3 as sample
@@ -864,14 +893,7 @@ def main():
             vec_types_found.update(layer_dict.keys())
         print(f"  {concept}: vec_types = {sorted(vec_types_found)}")
 
-    # Load model once before the loop (major efficiency improvement)
-    # Determine model name from first vector file
-    model_name = "meta-llama/Meta-Llama-3.1-8B-Instruct"
-    sample_file = next(Path('saved_vectors/llama/').glob('*.pt'), None)
-    if sample_file:
-        data = torch.load(sample_file, weights_only=False)
-        model_name = data.get('model_name', model_name)
-    
+    model_name = args.model
     print(f"Loading model: {model_name}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
@@ -889,13 +911,16 @@ def main():
     all_results = []
 
     # Set up incremental CSV saving
-    results_dir = Path('new_results')
-    results_dir.mkdir(exist_ok=True)
+    if args.results_dir is None:
+        args.results_dir = str(project_root / 'results' / 'csv')
+    results_dir = Path(args.results_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    model_suffix = f'_{short}'
     # For localization, include num_sentences in filename to avoid overwriting
     if experiment_type == "localization":
-        csv_path = results_dir / f'output_{experiment_type}_{args.num_sentences}sent{args.output_suffix}.csv'
+        csv_path = results_dir / f'output_{experiment_type}_{args.num_sentences}sent{model_suffix}{args.output_suffix}.csv'
     else:
-        csv_path = results_dir / f'output_{experiment_type}{args.output_suffix}.csv'
+        csv_path = results_dir / f'output_{experiment_type}{model_suffix}{args.output_suffix}.csv'
     csv_initialized = False  # Track if CSV header has been written
 
     # Aggregate results per (layer, coeff, grader_type)
@@ -957,7 +982,7 @@ def main():
                         
                         # Save plot after each concept (real-time visualization)
                         if len(all_results) > 0:
-                            _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sentences, suffix=args.output_suffix)
+                            _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sentences, suffix=f'{model_suffix}{args.output_suffix}')
                             
     elif experiment_type == "layer_detection_logit":
         # Layer detection using logits (not GPT judge)
@@ -1575,8 +1600,8 @@ def _save_localization_plot(all_results, layers_to_test, coeffs_to_test, num_sen
     plt.ylim(0, 100)
     plt.tight_layout()
     
-    plots_dir = Path('plots')
-    plots_dir.mkdir(exist_ok=True)
+    plots_dir = Path(__file__).resolve().parent.parent.parent / 'figures'
+    plots_dir.mkdir(parents=True, exist_ok=True)
     figure_path = plots_dir / f'success_rate_localization_{num_sentences}sent{suffix}.png'
     plt.savefig(figure_path, dpi=300, bbox_inches='tight')
     plt.close()
